@@ -274,6 +274,12 @@ class Http2Parser {
             onHeadersComplete(streamId);
         } else {
             headersCurrentStream = streamId;
+            // Validate the headers so far. The headers for this frame are now
+            // complete so report any problem (and reset the stream) now rather
+            // than once the remaining headers have been received. Any
+            // remaining CONTINUATION frames are still read (and swallowed) so
+            // the HPACK state for the connection remains consistent.
+            hpackDecoder.getHeaderEmitter().validateHeaders();
         }
     }
 
@@ -440,6 +446,9 @@ class Http2Parser {
         if (endOfHeaders) {
             headersCurrentStream = -1;
             onHeadersComplete(streamId);
+        } else {
+            // Validate the headers so far
+            hpackDecoder.getHeaderEmitter().validateHeaders();
         }
     }
 
@@ -579,17 +588,33 @@ class Http2Parser {
 
 
     protected void onHeadersComplete(int streamId) throws Http2Exception {
-        // Any left over data is a compression error
+        // Any left over data is a compression error. This is an HPACK field
+        // that is truncated at the end of the block and has to be checked
+        // before the headers are validated. Otherwise a stream error recorded
+        // during decoding (e.g. a header limit) would be reported instead and
+        // the connection, whose HPACK state can no longer be trusted, would
+        // remain in use.
         if (headerReadBuffer.position() > 0) {
             throw new ConnectionException(
                     sm.getString("http2Parser.processFrameHeaders.decodingDataLeft"),
                     Http2Error.COMPRESSION_ERROR);
         }
 
-        // Delay validation (and triggering any exception) until this point
-        // since all the headers still have to be read if a StreamException is
-        // going to be thrown.
-        hpackDecoder.getHeaderEmitter().validateHeaders();
+        try {
+            // Validate the headers once complete
+            hpackDecoder.getHeaderEmitter().validateHeaders();
+        } catch (StreamException se) {
+            // The block is abandoned. The header buffer is known to be empty
+            // but release the reference to the stream and reset the state
+            // ready for the next header block.
+            headersEndStream = false;
+            hpackDecoder.setHeaderEmitter(null);
+            // Reset size for new request if the buffer was previously expanded
+            if (headerReadBuffer.capacity() > Constants.DEFAULT_HEADER_READ_BUFFER_SIZE) {
+                headerReadBuffer = ByteBuffer.allocate(Constants.DEFAULT_HEADER_READ_BUFFER_SIZE);
+            }
+            throw se;
+        }
 
         synchronized (output) {
             output.headersEnd(streamId);
